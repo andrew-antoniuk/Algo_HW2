@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <iosfwd>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -35,3 +36,10 @@ public:
 
     friend std::ostream& operator<<(std::ostream& output, const Matrix& matrix);
 };
+
+std::map<std::size_t, std::size_t> hungarian(
+    std::size_t workers,
+    std::size_t jobs,
+    const Matrix& costs,
+    bool maximize = false
+);

@@ -193,3 +193,97 @@ std::ostream& operator<<(std::ostream& output, const Matrix& matrix) {
     print_border();
     return output;
 }
+
+std::map<std::size_t, std::size_t> hungarian(std::size_t workers, std::size_t jobs, const Matrix& costs, bool maximize) {
+    if (workers > jobs || costs.get_shape() != std::make_pair(workers, jobs)) {
+        throw std::invalid_argument("Expected a cost matrix with shape (workers, jobs) and workers <= jobs");
+    }
+
+    const double direction = maximize ? -1.0 : 1.0;
+    std::vector<std::vector<double>> adjusted_costs(
+        workers,
+        std::vector<double>(jobs)
+    );
+
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+        for (std::size_t job = 0; job < jobs; ++job) {
+            const double cost = costs(worker, job);
+            if (!std::isfinite(cost)) {
+                throw std::invalid_argument("Assignment costs must be finite");
+            }
+            adjusted_costs[worker][job] = direction * cost;
+        }
+    }
+
+    // Potentials track dual prices; p stores the matching and way its search path.
+    // Index 0 is the sentinel for the worker currently being assigned.
+    std::vector<double> u(workers + 1, 0.0);
+    std::vector<double> v(jobs + 1, 0.0);
+    std::vector<std::size_t> p(jobs + 1, 0);
+    std::vector<std::size_t> way(jobs + 1, 0);
+
+    for (std::size_t worker = 1; worker <= workers; ++worker) {
+        p[0] = worker;
+        // minv stores the cheapest known reduced cost to each unreached job.
+        std::vector<double> minv(jobs + 1, std::numeric_limits<double>::infinity());
+        std::vector<bool> used(jobs + 1, false);
+        std::size_t job = 0;
+
+        do {
+            used[job] = true;
+            const std::size_t current_worker = p[job];
+            double delta = std::numeric_limits<double>::infinity();
+            std::size_t next_job = 0;
+
+            for (std::size_t candidate = 1; candidate <= jobs; ++candidate) {
+                if (used[candidate]) {
+                    continue;
+                }
+
+                const double reduced_cost =
+                    adjusted_costs[current_worker - 1][candidate - 1]
+                    - u[current_worker]
+                    - v[candidate];
+
+                if (reduced_cost < minv[candidate]) {
+                    minv[candidate] = reduced_cost;
+                    way[candidate] = job;
+                }
+                if (minv[candidate] < delta) {
+                    delta = minv[candidate];
+                    next_job = candidate;
+                }
+            }
+
+            // Shift prices by the smallest slack so the search can reach
+            // another job through a newly tight edge.
+            for (std::size_t candidate = 0; candidate <= jobs; ++candidate) {
+                if (used[candidate]) {
+                    u[p[candidate]] += delta;
+                    v[candidate] -= delta;
+                } else {
+                    minv[candidate] -= delta;
+                }
+            }
+
+            job = next_job;
+        } while (p[job] != 0);
+
+        // Follow the saved path backward to add this worker to the matching.
+        do {
+            const std::size_t previous_job = way[job];
+            p[job] = p[previous_job];
+            job = previous_job;
+        } while (job != 0);
+    }
+
+    // Convert the job-to-worker matching into the requested worker-to-job map.
+    std::map<std::size_t, std::size_t> assignment;
+    for (std::size_t job = 1; job <= jobs; ++job) {
+        if (p[job] != 0) {
+            assignment[p[job] - 1] = job - 1;
+        }
+    }
+
+    return assignment;
+}
