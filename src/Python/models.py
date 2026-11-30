@@ -1,12 +1,14 @@
 import numpy as np
 from typing import Sequence
+from itertools import permutations
+from pathlib import Path
 
 from time import perf_counter
 from functools import wraps
 from typing import Callable, Any
 
 class Matrix:
-    def __init__(self, array: Sequence | np.ndarray, shape: tuple[int, int]) -> None:
+    def __init__(self, array, shape: tuple[int, int]) -> None:
         n, m = shape
 
         if not isinstance(n, int) or not isinstance(m, int) or n < 0 or m < 0:
@@ -26,10 +28,10 @@ class Matrix:
         end = start + self._col
         return self._M[start:end]
 
-    def get_col(self, c: int) -> list:
+    def get_col(self, c: int):
         return [self._M[row * self._col + c] for row in range(self._row)]
 
-    def __getitem__(self, key: tuple[int, int]):
+    def __getitem__(self, key: tuple[int, int]) -> Any:
 
         """
         Handles indexing and slicing only of these forms M[i, j], M[i, :], or M[:, j]
@@ -135,7 +137,7 @@ class Matrix:
 
         return "\n".join([border, *rows, border])
 
-def flatten(data: list | np.ndarray) -> np.ndarray:
+def flatten(data) -> np.ndarray:
 
     """
     USE FOR 2D ARRAYS BEFORE PLUGGING INTO THE MATRIX CONSRUCTOR
@@ -235,6 +237,91 @@ def hungarian(n: int, m: int, C: Matrix, key: bool = False) -> dict[int, int]:
             assignment[p[job] - 1] = job - 1
 
     return dict(enumerate(assignment))
+
+def naive_assignment(n: int, m: int, C: Matrix, key: bool = False) -> dict[int, int]:
+    """
+    Find an optimal assignment by testing every injective worker-to-job mapping.
+    This factorial-time implementation is intended only for small benchmarks.
+    """
+
+    if n < 0 or m < 0 or n > m or C.get_shape() != (n, m):
+        raise ValueError("Expected a cost matrix with shape (n, m) and n <= m")
+
+    best_cost = float("-inf") if key else float("inf")
+    best_assignment: dict[int, int] = {}
+
+    for selected_jobs in permutations(range(m), n):
+        total_cost = sum(float(C[worker, job]) for worker, job in enumerate(selected_jobs))
+        if (key and total_cost > best_cost) or (not key and total_cost < best_cost):
+            best_cost = total_cost
+            best_assignment = dict(enumerate(selected_jobs))
+
+    return best_assignment
+
+def generate_cost_matrix(
+    workers: int,
+    jobs: int,
+    seed: int | None = None,
+    low: int = -1000,
+    high: int = 1000
+) -> Matrix:
+    """Generate a reproducible rectangular integer-cost matrix."""
+
+    if workers < 0 or jobs < 0 or workers > jobs:
+        raise ValueError("Expected non-negative dimensions with workers <= jobs")
+    if low > high:
+        raise ValueError("low must be less than or equal to high")
+
+    rng = np.random.default_rng(seed)
+    values = rng.integers(low, high + 1, size=(workers, jobs))
+    return Matrix(values.flatten(), (workers, jobs))
+
+def write_matrix_to_txt(matrix: Matrix, path: str | Path) -> None:
+    """Write a matrix as a `rows columns` header followed by one row per line."""
+
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rows, columns = matrix.get_shape()
+
+    with output_path.open("w", encoding="utf-8", newline="\n") as file:
+        file.write(f"{rows} {columns}\n")
+        for row in range(rows):
+            file.write(" ".join(format(float(value), ".17g") for value in matrix.get_row(row)))
+            file.write("\n")
+
+def read_matrix_from_txt(path: str | Path) -> Matrix:
+    """Read the text format written by write_matrix_to_txt."""
+
+    with Path(path).open("r", encoding="utf-8") as file:
+        dimensions = file.readline().split()
+        if len(dimensions) != 2:
+            raise ValueError("The first line must contain the matrix row and column counts")
+
+        try:
+            rows, columns = map(int, dimensions)
+        except ValueError as error:
+            raise ValueError("Matrix dimensions must be integers") from error
+
+        if rows < 0 or columns < 0:
+            raise ValueError("Matrix dimensions must be non-negative")
+
+        values = []
+        for row in range(rows):
+            line = file.readline()
+            if not line:
+                raise ValueError(f"Missing matrix data on row {row}")
+            row_values = line.split()
+            if len(row_values) != columns:
+                raise ValueError(f"Expected {columns} values on row {row}")
+            try:
+                values.extend(map(float, row_values))
+            except ValueError as error:
+                raise ValueError(f"Invalid numeric value on row {row}") from error
+
+        if any(line.strip() for line in file):
+            raise ValueError("Unexpected data after the matrix values")
+
+    return Matrix(values, (rows, columns))
 
 def timer(func: Callable) -> Callable:
     @wraps(func)

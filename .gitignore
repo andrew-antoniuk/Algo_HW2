@@ -169,6 +169,7 @@ conda-meta/
 
 # mkdocs/Zensical documentation
 /site
+/bin
 
 # mypy
 .mypy_cache/
@@ -286,3 +287,7 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+src/Python/benchmark_data
+*.png
+*.csv
