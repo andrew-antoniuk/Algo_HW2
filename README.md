@@ -6,11 +6,15 @@ Run the Python benchmarks from the repository root with an interpreter that has
 NumPy, SciPy, and Matplotlib installed:
 
 ```powershell
-py -3.13 src\Python\bench.py --repeats 3
+py -3.13 src\Python\bench.py --samples 5 --repeats 1
 ```
 
-This creates deterministic square matrices in `src\Python\benchmark_data`,
-compares SciPy, the factorial-time naive solver (up to 9 workers), and the
+This creates deterministic square matrices in `src\Python\benchmark_data`
+and benchmarks the requested number of independently generated matrices per
+size and mode (100 by default). Omit `--samples` to enter the count
+interactively. A progress line shows completed matrices and estimated time
+remaining. It compares
+SciPy, the factorial-time naive solver (up to 9 workers), and the
 custom Hungarian implementation, and writes CSV results plus
 `src\Python\benchmark_runtime.png`. The plot includes scaled O(n^3) and O(n^4)
 reference curves. Python memory figures use `tracemalloc`, so native NumPy and

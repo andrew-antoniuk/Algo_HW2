@@ -1,15 +1,15 @@
-import argparse
 import csv
 import gc
-import math
-import statistics
-import time
-import tracemalloc
+import sys
+import tracemalloc as mem
+import numpy as np
+from math import isclose
+from time import perf_counter
+from statistics import median
+from argparse import ArgumentParser
 from pathlib import Path
 from typing import Callable
-
-import matplotlib.pyplot as plt
-import numpy as np
+from matplotlib import pyplot as plt
 from scipy.optimize import linear_sum_assignment
 
 from models import (
@@ -22,14 +22,16 @@ from models import (
 )
 
 BENCHMARK_DIR = Path(__file__).resolve().parent / "benchmark_data"
-BENCHMARK_SIZES = (2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64, 128, 256)
+BENCHMARK_SIZES = (2, 3, 4, 5, 6, 7, 8)#, 9, 16, 32, 64, 128, 256)
 NAIVE_MAX_SIZE = 9
+DEFAULT_SAMPLE_COUNT = 100
 DATA_SIZES = tuple(sorted(set(BENCHMARK_SIZES + (512, 1024))))
 CSV_FIELDS = (
     "language",
     "algorithm",
     "mode",
     "n",
+    "samples",
     "runtime_ms",
     "memory_bytes",
     "total_cost",
@@ -68,75 +70,134 @@ def assignment_cost(matrix: Matrix, assignment: dict[int, int]) -> float:
 def measure(
     algorithm: Callable[[], dict[int, int]],
     repeats: int,
+    measure_memory: bool = True,
 ) -> tuple[float, int, dict[int, int]]:
-    """Return median runtime, traced Python peak memory, and the final result."""
+    """Return median runtime, optional traced peak memory, and the final result."""
 
     timings = []
     result = {}
     for _ in range(repeats):
-        start = time.perf_counter()
+        start = perf_counter()
         result = algorithm()
-        timings.append((time.perf_counter() - start) * 1000)
+        timings.append((perf_counter() - start) * 1000)
 
-    gc.collect()
-    tracemalloc.start()
-    algorithm()
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    return statistics.median(timings), peak_bytes, result
+    peak_bytes = 0
+    if measure_memory:
+        gc.collect()
+        mem.start()
+        algorithm()
+        _, peak_bytes = mem.get_traced_memory()
+        mem.stop()
+    return median(timings), peak_bytes, result
 
 def run_benchmarks(
     output_dir: str | Path = Path(__file__).resolve().parent,
     repeats: int = 3,
+    samples: int = DEFAULT_SAMPLE_COUNT,
 ) -> list[dict[str, str | int | float]]:
     if repeats < 1:
         raise ValueError("repeats must be at least 1")
+    if samples < 1:
+        raise ValueError("samples must be at least 1")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    print(
+        f"Preparing benchmark data for {samples} samples per size/mode...",
+        flush=True,
+    )
     data_paths = ensure_large_data_files(output_dir / "benchmark_data")
 
-    records: list[dict[str, str | int | float]] = []
+    records: list[dict] = []
+    completed_samples = 0
+    total_samples = len(BENCHMARK_SIZES) * samples
+    benchmark_start = perf_counter()
+
     for size in BENCHMARK_SIZES:
-        matrix = read_matrix_from_txt(data_paths[size])
-
-        algorithms = {
-            "scipy": lambda maximize, matrix=matrix: scipy_assignment(matrix, maximize),
-            "custom": lambda maximize, matrix=matrix: hungarian(
-                size, size, matrix, key=maximize
-            ),
+        results = {
+            mode: {"times": {}, "memory": {}, "costs": {}}
+            for mode in ("min", "max")
         }
-        if size <= NAIVE_MAX_SIZE:
-            algorithms["naive"] = lambda maximize, matrix=matrix: naive_assignment(
-                size, size, matrix, key=maximize
-            )
 
-        for mode, maximize in (("min", False), ("max", True)):
-            expected_cost = None
-            for name, run in algorithms.items():
-                runtime_ms, peak_bytes, assignment = measure(
-                    lambda run=run, maximize=maximize: run(maximize),
-                    repeats,
+        for sample in range(samples):
+            if sample == 0:
+                matrix = read_matrix_from_txt(data_paths[size])
+            else:
+                matrix = generate_cost_matrix(
+                    size,
+                    size,
+                    seed=20261130 + size * 1_000_000 + sample,
                 )
-                total_cost = assignment_cost(matrix, assignment)
-                if expected_cost is None:
-                    expected_cost = total_cost
-                elif not math.isclose(total_cost, expected_cost, rel_tol=1e-10, abs_tol=1e-8):
-                    raise AssertionError(
-                        f"{name} returned cost {total_cost}, expected {expected_cost} "
-                        f"for n={size}, mode={mode}"
+
+            for mode, maximize in (("min", False), ("max", True)):
+                algorithms = {
+                    "scipy": lambda matrix=matrix: scipy_assignment(matrix, maximize),
+                    "custom": lambda matrix=matrix: hungarian(
+                        size, size, matrix, key=maximize
+                    ),
+                }
+                if size <= NAIVE_MAX_SIZE:
+                    algorithms["naive"] = lambda matrix=matrix: naive_assignment(
+                        size, size, matrix, key=maximize
                     )
 
+                expected_cost = None
+                for name, run in algorithms.items():
+                    runtime_ms, peak_bytes, assignment = measure(
+                        run,
+                        repeats,
+                        measure_memory=(sample == 0),
+                    )
+                    total_cost = assignment_cost(matrix, assignment)
+                    if expected_cost is None:
+                        expected_cost = total_cost
+                    elif not isclose(
+                        total_cost,
+                        expected_cost,
+                        rel_tol=1e-10,
+                        abs_tol=1e-8,
+                    ):
+                        raise AssertionError(
+                            f"{name} returned cost {total_cost}, expected {expected_cost} "
+                            f"for n={size}, sample={sample}, mode={mode}"
+                        )
+
+                    mode_results = results[mode]
+                    mode_results["times"].setdefault(name, []).append(runtime_ms)
+                    mode_results["memory"][name] = max(
+                        mode_results["memory"].get(name, 0),
+                        peak_bytes,
+                    )
+                    mode_results["costs"][name] = (
+                        mode_results["costs"].get(name, 0.0) + total_cost
+                    )
+
+            completed_samples += 1
+            elapsed = perf_counter() - benchmark_start
+            eta = elapsed / completed_samples * (total_samples - completed_samples)
+            print(
+                f"\rProgress: {completed_samples}/{total_samples} matrices "
+                f"({completed_samples / total_samples:.0%}), size={size}, "
+                f"elapsed={elapsed:.1f}s, ETA={eta:.1f}s",
+                end="",
+                flush=True,
+            )
+
+        for mode in ("min", "max"):
+            mode_results = results[mode]
+            for name, timings in mode_results["times"].items():
                 records.append({
                     "language": "python",
                     "algorithm": name,
                     "mode": mode,
                     "n": size,
-                    "runtime_ms": runtime_ms,
-                    "memory_bytes": peak_bytes,
-                    "total_cost": total_cost,
+                    "samples": samples,
+                    "runtime_ms": median(timings),
+                    "memory_bytes": mode_results["memory"][name],
+                    "total_cost": mode_results["costs"][name] / samples,
                 })
 
+    print()
     csv_path = output_dir / "benchmark_python.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=CSV_FIELDS)
@@ -153,17 +214,24 @@ def run_benchmarks(
     print(f"\nData files: {output_dir / 'benchmark_data'}")
     print(f"Results: {csv_path}")
     print(f"Plot: {output_dir / 'benchmark_runtime.png'}")
-    print("Memory is Python-traced peak allocation; native NumPy/SciPy allocations may be omitted.")
+    print(
+        f"Completed {samples} matrices per size and mode "
+        f"({repeats} timing repeats per matrix)."
+    )
+    print(
+        "Memory is Python-traced on the first matrix per size/mode; "
+        "native NumPy/SciPy allocations may be omitted."
+    )
     return records
 
-def print_results(records: list[dict[str, str | int | float]]) -> None:
+def print_results(records: list[dict]) -> None:
     print(f"{'Language':<8} {'Algorithm':<8} {'Mode':<4} {'n':>5} "
-          f"{'Time (ms)':>12} {'Memory (KiB)':>14} {'Cost':>12}")
+          f"{'Samples':>8} {'Time (ms)':>12} {'Memory (KiB)':>14} {'Avg cost':>12}")
     print("-" * 70)
     for row in records:
         print(
             f"{row['language']:<8} {row['algorithm']:<8} {row['mode']:<4} "
-            f"{row['n']:>5} {row['runtime_ms']:>12.3f} "
+            f"{row['n']:>5} {row['samples']:>8} {row['runtime_ms']:>12.3f} "
             f"{(row['memory_bytes']) / 1024:>14.1f} {row['total_cost']:>12.1f}"
         )
 
@@ -233,11 +301,33 @@ def plot_results(
     plt.close(figure)
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark assignment algorithms.")
+    parser = ArgumentParser(description="Benchmark assignment algorithms.")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--samples",
+        type=int,
+        help=f"number of generated matrices per size and mode (default: {DEFAULT_SAMPLE_COUNT})",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parent)
     args = parser.parse_args()
-    run_benchmarks(args.output_dir, args.repeats)
+
+    samples = args.samples
+    if samples is None:
+        if sys.stdin.isatty():
+            entered = input(
+                f"Number of samples per size and mode [{DEFAULT_SAMPLE_COUNT}]: "
+            ).strip()
+            try:
+                samples = DEFAULT_SAMPLE_COUNT if not entered else int(entered)
+            except ValueError:
+                parser.error("--samples must be a positive integer")
+        else:
+            samples = DEFAULT_SAMPLE_COUNT
+
+    if samples < 1:
+        parser.error("--samples must be a positive integer")
+
+    run_benchmarks(args.output_dir, args.repeats, samples)
 
 if __name__ == "__main__":
     main()

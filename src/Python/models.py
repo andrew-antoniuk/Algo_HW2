@@ -1,5 +1,4 @@
 import numpy as np
-from typing import Sequence
 from itertools import permutations
 from pathlib import Path
 
